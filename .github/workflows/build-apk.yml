@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "*.zip"
+      - "EXAMENY-ANDROID-APK-PACKAGE*.zip"
       - ".github/workflows/build-apk.yml"
 
 permissions:
@@ -16,110 +16,178 @@ concurrency:
 
 jobs:
   build:
-    name: Build and verify debug APK
+    name: Build and verify Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find the uploaded project archive
-        id: archive
+      - name: Locate project archive
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t archives < <(find . -maxdepth 1 -type f -iname 'obshchestvovedenie-apk-starter*.zip' -print)
+
+          mapfile -t archives < <(
+            find "$GITHUB_WORKSPACE" \
+              -maxdepth 1 \
+              -type f \
+              -iname 'EXAMENY-ANDROID-APK-PACKAGE*.zip' \
+              -print
+          )
+
           if [ "${#archives[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one obshchestvovedenie-apk-starter*.zip in repository root; found ${#archives[@]}."
-            printf 'Found: %s\n' "${archives[@]:-none}"
+            echo "::error::Expected exactly one EXAMENY-ANDROID-APK-PACKAGE*.zip archive."
+            echo "Found: ${#archives[@]}"
+            find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -print
             exit 1
           fi
-          echo "path=${archives[0]}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract project and verify required source files
+          echo "archive=${archives[0]}" >> "$GITHUB_OUTPUT"
+          echo "Found archive: ${archives[0]}"
+
+      - name: Extract project archive
         shell: bash
         env:
-          ARCHIVE: ${{ steps.archive.outputs.path }}
+          ARCHIVE: ${{ steps.locate.outputs.archive }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/exameny-kit"
-          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/exameny-kit"
-          mapfile -t package_files < <(find "$RUNNER_TEMP/exameny-kit" -type f -path '*/app/package.json' -print)
-          if [ "${#package_files[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one app/package.json in the archive; found ${#package_files[@]}."
+
+          mkdir -p "$RUNNER_TEMP/exameny"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/exameny"
+
+          echo "Archive extracted successfully."
+
+      - name: Detect application directory
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t manifests < <(
+            find "$RUNNER_TEMP/exameny" \
+              -type f \
+              -path '*/app/package.json' \
+              -print
+          )
+
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one app/package.json."
+            echo "Found: ${#manifests[@]}"
+            find "$RUNNER_TEMP/exameny" -name package.json -print
             exit 1
           fi
-          APP_DIR="$(dirname "${package_files[0]}")"
+
+          APP_DIR="$(dirname "${manifests[0]}")"
           PROJECT_DIR="$(dirname "$APP_DIR")"
+
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Application: $APP_DIR"
+          echo "Project: $PROJECT_DIR"
+
+      - name: Verify required source materials
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+          APP_DIR: ${{ steps.project.outputs.app_dir }}
+        run: |
+          set -euo pipefail
+
           PDF="$PROJECT_DIR/content/obshchestvovedenie/assets/user-supplements/11 16.pdf"
+
           if [ ! -s "$PDF" ]; then
-            echo "::error::Required PDF is missing or empty: $PDF"
+            echo "::error::Required PDF is missing: $PDF"
+            find "$RUNNER_TEMP/exameny" -type f -iname '11 16.pdf' -print
             exit 1
           fi
-          if [ ! -f "$APP_DIR/package-lock.json" ]; then
-            echo "::error::package-lock.json is missing; reproducible npm ci cannot run."
+
+          if [ ! -s "$APP_DIR/package-lock.json" ]; then
+            echo "::error::app/package-lock.json is missing."
             exit 1
           fi
-          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Verified required PDF: $PDF ($(stat -c%s "$PDF") bytes)"
+
+          echo "Required PDF exists."
+          ls -lh "$PDF"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: ${{ runner.temp }}/exameny-kit/**/app/package-lock.json
+          node-version: "20"
 
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
-      - name: Install dependencies
-        working-directory: ${{ env.APP_DIR }}
+      - name: Install Node dependencies
+        working-directory: ${{ steps.project.outputs.app_dir }}
         run: npm ci --no-audit --no-fund
 
-      - name: Build web app and run content checks
-        working-directory: ${{ env.APP_DIR }}
+      - name: Build web application and run tests
+        working-directory: ${{ steps.project.outputs.app_dir }}
+        shell: bash
         run: |
           set -euo pipefail
-          npm run build
-          test -s public/data/obshchestvovedenie/assets/user-supplements/11\ 16.pdf
-          echo "Verified PDF survived content synchronization."
 
-      - name: Prepare Android project
-        working-directory: ${{ env.APP_DIR }}
+          npm run build
+
+          PDF="public/data/obshchestvovedenie/assets/user-supplements/11 16.pdf"
+
+          if [ ! -s "$PDF" ]; then
+            echo "::error::PDF is missing after content synchronization: $PDF"
+            exit 1
+          fi
+
+          echo "Web build and content checks passed."
+
+      - name: Synchronize Capacitor Android project
+        working-directory: ${{ steps.project.outputs.app_dir }}
         run: npx cap sync android
 
-      - name: Verify Android wrapper
-        working-directory: ${{ env.APP_DIR }}/android
+      - name: Verify Android project
+        working-directory: ${{ steps.project.outputs.app_dir }}/android
+        shell: bash
         run: |
           set -euo pipefail
-          test -f gradlew
+
+          if [ ! -f gradlew ]; then
+            echo "::error::Android Gradle wrapper is missing."
+            exit 1
+          fi
+
           chmod +x gradlew
-          java -version
           ./gradlew --version
 
-      - name: Assemble debug APK
-        working-directory: ${{ env.APP_DIR }}/android
+      - name: Build Android debug APK
+        working-directory: ${{ steps.project.outputs.app_dir }}/android
         run: ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Verify APK exists
-        working-directory: ${{ env.APP_DIR }}/android
+      - name: Verify generated APK
+        working-directory: ${{ steps.project.outputs.app_dir }}/android
+        shell: bash
         run: |
           set -euo pipefail
+
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          echo "APK successfully generated:"
           ls -lh "$APK"
           sha256sum "$APK"
 
-      - name: Upload debug APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: EXAMENY-debug-APK
-          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.project.outputs.app_dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
