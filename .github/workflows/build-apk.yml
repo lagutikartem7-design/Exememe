@@ -1,0 +1,126 @@
+
+name: Build EXAMENY Android debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exameny-android-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find the uploaded project archive
+        id: archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname 'obshchestvovedenie-apk-starter*.zip' -print)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one obshchestvovedenie-apk-starter*.zip in repository root; found ${#archives[@]}."
+            printf 'Found: %s\n' "${archives[@]:-none}"
+            exit 1
+          fi
+          echo "path=${archives[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract project and verify required source files
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/exameny-kit"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/exameny-kit"
+          mapfile -t package_files < <(find "$RUNNER_TEMP/exameny-kit" -type f -path '*/app/package.json' -print)
+          if [ "${#package_files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one app/package.json in the archive; found ${#package_files[@]}."
+            exit 1
+          fi
+          APP_DIR="$(dirname "${package_files[0]}")"
+          PROJECT_DIR="$(dirname "$APP_DIR")"
+          PDF="$PROJECT_DIR/content/obshchestvovedenie/assets/user-supplements/11 16.pdf"
+          if [ ! -s "$PDF" ]; then
+            echo "::error::Required PDF is missing or empty: $PDF"
+            exit 1
+          fi
+          if [ ! -f "$APP_DIR/package-lock.json" ]; then
+            echo "::error::package-lock.json is missing; reproducible npm ci cannot run."
+            exit 1
+          fi
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Verified required PDF: $PDF ($(stat -c%s "$PDF") bytes)"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ${{ runner.temp }}/exameny-kit/**/app/package-lock.json
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web app and run content checks
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          npm run build
+          test -s public/data/obshchestvovedenie/assets/user-supplements/11\ 16.pdf
+          echo "Verified PDF survived content synchronization."
+
+      - name: Prepare Android project
+        working-directory: ${{ env.APP_DIR }}
+        run: npx cap sync android
+
+      - name: Verify Android wrapper
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          test -f gradlew
+          chmod +x gradlew
+          java -version
+          ./gradlew --version
+
+      - name: Assemble debug APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK exists
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EXAMENY-debug-APK
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
