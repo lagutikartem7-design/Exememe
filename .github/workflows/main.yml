@@ -8,6 +8,8 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      DEBUG_KEYSTORE: ${{ github.workspace }}/.signing/debug.keystore
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,6 +19,17 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: .signing
+          key: debug-keystore-v1
+      - name: Create signing key on first run
+        run: |
+          if [ ! -f "$DEBUG_KEYSTORE" ]; then
+            mkdir -p .signing
+            keytool -genkeypair -keystore "$DEBUG_KEYSTORE" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
       - name: Unpack project
         run: unzip -q project.zip
       - name: Build web app and sync Android
@@ -27,11 +40,13 @@ jobs:
           npx cap sync android
       - name: Build APK
         working-directory: app/android
+        env:
+          APP_VERSION_CODE: ${{ github.run_number }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew clean assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: obshchestvovedenie-apk
+          name: obshchestvovedenie-apk-${{ github.run_number }}
           path: app/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
